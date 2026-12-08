@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smbaudit"
+version = "1.0.0"
+description = "Audit SMB servers: signing, SMBv1, dialects, null sessions, guest access and readable / writable shares — anonymously or with an account."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "BegdeBekir"}]
+keywords = ["pentest", "security", "network", "smb", "smb-signing", "ntlm-relay", "null-session", "file-shares"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/BegdeBekir/SMBAudit"
+Issues = "https://github.com/BegdeBekir/SMBAudit/issues"
+
+[project.scripts]
+smbaudit = "smbaudit.cli:main"
+
+[tool.setuptools]
+packages = ["smbaudit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
