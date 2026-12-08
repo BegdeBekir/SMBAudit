@@ -21,6 +21,7 @@ from . import _ntlm as ntlm
 
 DIALECTS = {0x0202: "2.0.2", 0x0210: "2.1", 0x0300: "3.0", 0x0302: "3.0.2", 0x0311: "3.1.1"}
 NEGOTIATE, SESSION_SETUP, LOGOFF, TREE_CONNECT, TREE_DISCONNECT, CREATE, CLOSE, READ, WRITE, IOCTL = 0, 1, 2, 3, 4, 5, 6, 8, 9, 11
+QUERY_DIRECTORY = 14
 
 STATUS_SUCCESS = 0
 STATUS_MORE_PROCESSING = 0xC0000016
@@ -32,6 +33,8 @@ STATUS_INSUFF_SERVER_RESOURCES = 0xC0000205
 STATUS_INVALID_HANDLE = 0xC0000008
 STATUS_BUFFER_OVERFLOW = 0x80000005
 STATUS_PENDING = 0x00000103
+STATUS_NO_MORE_FILES = 0x80000006
+STATUS_END_OF_FILE = 0xC0000011
 
 SESSION_IS_GUEST, SESSION_IS_NULL, SESSION_ENCRYPT = 0x1, 0x2, 0x4
 
@@ -304,6 +307,73 @@ class SMB2:
             raise SMBError(STATUS_NOT_SUPPORTED, "maximal access not returned")
         finally:
             self.close_file(tree_id, fid)
+
+    def open(self, tree_id: int, path: str, directory: bool) -> tuple[bytes, int]:
+        """Opens a file or directory for reading only; returns (file id, size)."""
+        nm = path.replace("/", "\\").strip("\\").encode("utf-16-le")
+        access = 0x00100081 if directory else 0x00120089  # LIST_DIRECTORY|READ_ATTRIBUTES|SYNC / READ_DATA|READ_EA|READ_ATTRIBUTES|READ_CONTROL|SYNC
+        options = 0x01 if directory else 0x40  # DIRECTORY_FILE / NON_DIRECTORY_FILE
+        body = struct.pack("<HBBIQQIIIIIHHII", 57, 0, 0, 2, 0, 0, access, 0, 7, 1, options, 120, len(nm), 0, 0) + (nm or b"\x00")
+        status, _, rb = self._send(CREATE, body, tree_id)
+        if status != STATUS_SUCCESS:
+            raise SMBError(status, "open " + path)
+        return rb[64:80], struct.unpack("<Q", rb[48:56])[0]
+
+    def list_dir(self, tree_id: int, path: str = "") -> list[dict]:
+        """Directory entries: name, size, is_dir, mtime (Windows FILETIME)."""
+        fid, _ = self.open(tree_id, path, True)
+        out: list[dict] = []
+        try:
+            flags = 0x01  # RESTART_SCANS
+            pattern = "*".encode("utf-16-le")
+            while True:
+                body = struct.pack("<HBBI16sHHI", 33, 0x01, flags, 0, fid, 96, len(pattern), 65536) + pattern
+                status, hdr, rb = self._send(QUERY_DIRECTORY, body, tree_id)
+                if status == STATUS_NO_MORE_FILES:
+                    break
+                if status != STATUS_SUCCESS:
+                    raise SMBError(status, "list " + (path or "\\"))
+                off, ln = struct.unpack("<HI", rb[2:8])
+                data = (hdr + rb)[off:off + ln]
+                p = 0
+                while p < len(data):
+                    nxt = struct.unpack("<I", data[p:p + 4])[0]
+                    mtime = struct.unpack("<Q", data[p + 24:p + 32])[0]
+                    size = struct.unpack("<Q", data[p + 40:p + 48])[0]
+                    attrs, nlen = struct.unpack("<II", data[p + 56:p + 64])
+                    name = data[p + 64:p + 64 + nlen].decode("utf-16-le", "replace")
+                    if name not in (".", ".."):
+                        out.append({"name": name, "size": size, "is_dir": bool(attrs & 0x10), "mtime": mtime, "attrs": attrs})
+                    if not nxt:
+                        break
+                    p += nxt
+                flags = 0
+        finally:
+            self.close_file(tree_id, fid)
+        return out
+
+    def read_file(self, tree_id: int, path: str, limit: int = 1 << 20) -> bytes:
+        """Reads up to ``limit`` bytes from the start of a file (64 KiB per request)."""
+        fid, size = self.open(tree_id, path, False)
+        data = b""
+        try:
+            while len(data) < min(size, limit):
+                want = min(65536, min(size, limit) - len(data))
+                body = struct.pack("<HBBIQ16sIIIHHB", 49, 0x50, 0, want, len(data), fid, 0, 0, 0, 0, 0, 0)
+                status, hdr, rb = self._send(READ, body, tree_id)
+                if status == STATUS_END_OF_FILE:
+                    break
+                if status != STATUS_SUCCESS:
+                    raise SMBError(status, "read " + path)
+                off = rb[2]
+                ln = struct.unpack("<I", rb[4:8])[0]
+                chunk = (hdr + rb)[off:off + ln]
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            self.close_file(tree_id, fid)
+        return data
 
     def close_file(self, tree_id: int, fid: bytes) -> None:
         try:

@@ -162,6 +162,7 @@ One tool per step of an internal network penetration test. Each one does one job
 | 4 | [LegacyWindows](https://github.com/BegdeBekir/LegacyWindows) | End-of-life Windows (2000 … 2012 R2, old 10/11), SMBv1, MS17-010 |
 | 5 | [VersionHunter](https://github.com/BegdeBekir/VersionHunter) | End-of-life software and versions with known critical CVEs |
 | 6 | **SMBAudit** | SMB signing, SMB1, null sessions, guest access, readable / writable shares |
+| 7 | [ShareSecrets](https://github.com/BegdeBekir/ShareSecrets) | Passwords, keys, vaults, unattend files and backups inside readable shares |
 
 ## License
 
