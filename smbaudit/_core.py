@@ -44,6 +44,8 @@ class Finding:
     def __post_init__(self) -> None:
         if self.severity not in _SEV_RANK:
             raise ValueError("unknown severity " + repr(self.severity))
+        if not isinstance(self.evidence, dict) or not isinstance(self.remediation, str):
+            raise TypeError("Finding(%s): evidence must be a dict and remediation a str" % self.check)
 
 
 def sev_at_least(sev: str, minimum: str) -> bool:
@@ -157,6 +159,8 @@ def targets_from_results(path: str, services: Iterable[str] = (), ports: Iterabl
             continue
         port = r.get("port")
         sv = str(r.get("service") or "")
+        if not sv and str(r.get("url", "")).lower().startswith(("http://", "https://")):
+            sv = "https" if str(r["url"]).lower().startswith("https") else "http"  # WebInventory / PanelHunter rows
         if not services and not ports:
             out.append(Target(host, int(port) if port else None, sv))
         elif (port in ports) or (sv.lower() in services):
@@ -366,6 +370,13 @@ def printable(b: bytes, limit: int = 200) -> str:
 _DEBUG = False
 
 
+def hostport(host: str, port) -> str:
+    """host:port, with IPv6 addresses in brackets; just the host when there is no port."""
+    if not port:
+        return host
+    return ("[%s]:%d" if ":" in host else "%s:%d") % (host, port)
+
+
 def debug(msg: str) -> None:
     if _DEBUG:
         sys.stderr.write("[debug] " + msg + "\n")
@@ -374,6 +385,10 @@ def debug(msg: str) -> None:
 def info(msg: str, quiet: bool = False) -> None:
     if not quiet:
         sys.stderr.write(msg + "\n")
+
+
+def warn(msg: str) -> None:
+    sys.stderr.write("warning: " + msg + "\n")
 
 
 _COLORS = {"critical": "\033[1;35m", "high": "\033[1;31m", "medium": "\033[33m", "low": "\033[36m", "info": "\033[2m"}
@@ -410,7 +425,7 @@ def table(rows: list[dict], columns: list[tuple[str, str]], color_key: Optional[
 
 
 def findings_table(findings: list[Finding], color: bool = False) -> str:
-    rows = [dict(sev=f.severity.upper(), severity=f.severity, target=f.host + (":" + str(f.port) if f.port else ""),
+    rows = [dict(sev=f.severity.upper(), severity=f.severity, target=hostport(f.host, f.port),
                  title=f.title) for f in sorted(findings, key=lambda f: (-_SEV_RANK[f.severity], f.host, f.port or 0))]
     return table(rows, [("sev", "SEVERITY"), ("target", "TARGET"), ("title", "FINDING")], "severity", color, 110)
 
@@ -503,7 +518,7 @@ def to_markdown(report: Report, columns: list[tuple[str, str]]) -> str:
     if report.findings:
         out += ["## Findings", "", "| Severity | Target | Finding | Detail |", "|---|---|---|---|"]
         for f in sorted(report.findings, key=lambda f: (-_SEV_RANK[f.severity], f.host)):
-            out.append("| %s | %s | %s | %s |" % (f.severity.upper(), _md(f.host + (":%d" % f.port if f.port else "")), _md(f.title), _md(f.detail)))
+            out.append("| %s | %s | %s | %s |" % (f.severity.upper(), _md(hostport(f.host, f.port)), _md(f.title), _md(f.detail)))
         out.append("")
     if report.results:
         out += ["## Results", "", "| " + " | ".join(h for _, h in columns) + " |", "|" + "---|" * len(columns)]
@@ -546,7 +561,9 @@ def main_wrapper(fn: Callable[[argparse.Namespace], Awaitable[int]], parser: arg
     global _DEBUG
     args = parser.parse_args(argv)
     _DEBUG = bool(getattr(args, "debug", False))
-    if not (args.targets or args.input_list or args.from_results) and not getattr(args, "no_targets_ok", False):
+    ok = getattr(args, "no_targets_ok", False)
+    ok = ok(args) if callable(ok) else ok  # a tool may run without targets in some modes (e.g. --listen)
+    if not (args.targets or args.input_list or args.from_results) and not ok:
         parser.error("no targets — give IPs / networks, -iL FILE or --from results.json")
     if sys.platform == "win32" and sys.version_info < (3, 8):  # pragma: no cover
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())

@@ -209,9 +209,33 @@ def _field(data: bytes, offset: int) -> bytes:
     return struct.pack("<HHI", len(data), len(data), offset)
 
 
+AV_CHANNEL_BINDINGS = 10
+
+
+def tls_cbt(cert_der: bytes) -> bytes:
+    """MsvAvChannelBindings value for a TLS server certificate: MD5 of the gss_channel_bindings_struct carrying
+    'tls-server-end-point:' + SHA-256(cert) (RFC 5929; SHA-256 also for the MD5 / SHA-1 signed certificates)."""
+    app = b"tls-server-end-point:" + hashlib.sha256(cert_der).digest()
+    return hashlib.md5(b"\x00" * 16 + struct.pack("<I", len(app)) + app).digest()
+
+
+def with_av(target_info: bytes, av_id: int, value: bytes) -> bytes:
+    """target_info with one AV pair added (or replaced) before MsvAvEOL."""
+    out, p = b"", 0
+    while p + 4 <= len(target_info):
+        aid, ln = struct.unpack_from("<HH", target_info, p)
+        if aid == AV_EOL:
+            break
+        if aid != av_id:
+            out += target_info[p:p + 4 + ln]
+        p += 4 + ln
+    return out + struct.pack("<HH", av_id, len(value)) + value + struct.pack("<HH", AV_EOL, 0)
+
+
 def authenticate(chal: Challenge, user: str = "", password: str = "", domain: str = "", nthash: bytes = b"",
-                 workstation: str = "", anon_lm_zero: bool = False) -> tuple[bytes, bytes]:
-    """AUTHENTICATE message and the exported session key. Empty user = anonymous."""
+                 workstation: str = "", anon_lm_zero: bool = False, channel_bindings: Optional[bytes] = None) -> tuple[bytes, bytes]:
+    """AUTHENTICATE message and the exported session key. Empty user = anonymous. channel_bindings: the 16-byte
+    MsvAvChannelBindings value (tls_cbt) to send, b"" for an explicit all-zero value, None to send the target info as is."""
     flags = chal.flags & ~NEGOTIATE_VERSION
     uni = True
     enc = (lambda s: s.encode("utf-16-le")) if uni else (lambda s: s.encode("latin-1"))
@@ -224,7 +248,10 @@ def authenticate(chal: Challenge, user: str = "", password: str = "", domain: st
         ntowf = hmac.new(key, (user.upper() + domain).encode("utf-16-le"), hashlib.md5).digest()
         client_chal = os.urandom(8)
         ts = chal.info.get(AV_TIMESTAMP) or int((time.time() + 11644473600) * 10_000_000)
-        temp = b"\x01\x01" + b"\x00" * 6 + struct.pack("<Q", ts) + client_chal + b"\x00" * 4 + chal.target_info_raw + b"\x00" * 4
+        info = chal.target_info_raw
+        if channel_bindings is not None:
+            info = with_av(info, AV_CHANNEL_BINDINGS, channel_bindings or b"\x00" * 16)
+        temp = b"\x01\x01" + b"\x00" * 6 + struct.pack("<Q", ts) + client_chal + b"\x00" * 4 + info + b"\x00" * 4
         proof = hmac.new(ntowf, chal.server_challenge + temp, hashlib.md5).digest()
         nt = proof + temp
         lm = b"\x00" * 24
@@ -288,3 +315,76 @@ def spnego_init(ntlm_msg: bytes) -> bytes:
 
 def spnego_resp(ntlm_msg: bytes) -> bytes:
     return _tlv(0xA1, _tlv(0x30, _tlv(0xA2, _tlv(0x04, ntlm_msg))))
+
+
+# --------------------------------------------------------------------------- session security (sign + seal)
+
+
+class RC4:
+    """Stateful RC4 (NTLM sealing keeps one keystream per direction for the whole session)."""
+
+    def __init__(self, key: bytes) -> None:
+        s = list(range(256))
+        j = 0
+        for i in range(256):
+            j = (j + s[i] + key[i % len(key)]) % 256
+            s[i], s[j] = s[j], s[i]
+        self.s, self.i, self.j = s, 0, 0
+
+    def update(self, data: bytes) -> bytes:
+        s, i, j = self.s, self.i, self.j
+        out = bytearray()
+        for b in data:
+            i = (i + 1) % 256
+            j = (j + s[i]) % 256
+            s[i], s[j] = s[j], s[i]
+            out.append(b ^ s[(s[i] + s[j]) % 256])
+        self.i, self.j = i, j
+        return bytes(out)
+
+
+def _magic(key: bytes, what: str) -> bytes:
+    return hashlib.md5(key + ("session key to %s key magic constant" % what).encode() + b"\x00").digest()
+
+
+class Session:
+    """NTLMv2 extended session security (MS-NLMP 3.4.4 / 3.4.3): client-side seal and unseal."""
+
+    def __init__(self, exported_key: bytes, flags: int) -> None:
+        self.flags = flags
+        self.c_sign = _magic(exported_key, "client-to-server signing")
+        self.s_sign = _magic(exported_key, "server-to-client signing")
+        self.c_seal = RC4(_magic(exported_key, "client-to-server sealing"))
+        self.s_seal = RC4(_magic(exported_key, "server-to-client sealing"))
+        self.c_seq = 0
+        self.s_seq = 0
+
+    def seal(self, msg: bytes) -> tuple[bytes, bytes]:
+        """(signature, sealed message)."""
+        seq = struct.pack("<I", self.c_seq)
+        sealed = self.c_seal.update(msg)
+        checksum = hmac.new(self.c_sign, seq + msg, hashlib.md5).digest()[:8]
+        if self.flags & NEGOTIATE_KEY_EXCH:
+            checksum = self.c_seal.update(checksum)
+        self.c_seq += 1
+        return struct.pack("<I", 1) + checksum + seq, sealed
+
+    def sign(self, msg: bytes) -> bytes:
+        seq = struct.pack("<I", self.c_seq)
+        checksum = hmac.new(self.c_sign, seq + msg, hashlib.md5).digest()[:8]
+        if self.flags & NEGOTIATE_KEY_EXCH:
+            checksum = self.c_seal.update(checksum)
+        self.c_seq += 1
+        return struct.pack("<I", 1) + checksum + seq
+
+    def unseal(self, signature: bytes, sealed: bytes) -> bytes:
+        msg = self.s_seal.update(sealed)
+        checksum = signature[4:12]
+        seq = signature[12:16]
+        expected = hmac.new(self.s_sign, seq + msg, hashlib.md5).digest()[:8]
+        if self.flags & NEGOTIATE_KEY_EXCH:
+            expected = self.s_seal.update(expected)
+        if expected != checksum:
+            raise ValueError("NTLM signature check failed")
+        self.s_seq += 1
+        return msg
