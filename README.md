@@ -4,6 +4,10 @@
 
 **Audit SMB servers: signing, SMBv1, dialects, null sessions, guest access and readable / writable shares — anonymously or with an account.**
 
+![SMBAudit — a real run](docs/demo.svg)
+
+<sub>A real run, recorded for this README — where it ran is in the window title and under [Tested against](#tested-against).</sub>
+
 SMB is where most internal tests find their first foothold: servers that do not require signing (NTLM relay targets),
 SMBv1 still enabled, null sessions on domain controllers, guest logons, and shares that anyone can read or write.
 SMBAudit checks all of it per host in one pass, with its own small SMB2/3 client (no impacket, no Samba tools).
